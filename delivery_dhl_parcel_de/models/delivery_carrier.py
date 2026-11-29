@@ -155,6 +155,7 @@ class DeliveryCarrier(models.Model):
 
     def prepare_product_data_request(self, picking):
         products_data = []
+        currency = (self.company_id or picking.company_id).currency_id.name
         for rec in picking.move_line_ids.filtered("product_id"):
             if picking.sale_id:
                 order_lines = rec.move_id.sale_line_id | picking.sale_id.order_line
@@ -202,9 +203,7 @@ class DeliveryCarrier(models.Model):
                 "itemDescription": rec.product_id.name,
                 "packagedQuantity": rec.quantity,
                 "itemValue": {
-                    "currency": self.company_id
-                    and self.company_id.currency_id
-                    and self.company_id.currency_id.name,
+                    "currency": currency,
                     "value": round(item_value, 3),
                 },
                 "itemWeight": {
@@ -383,14 +382,13 @@ class DeliveryCarrier(models.Model):
             "consignee": consignee,
         }
 
+        currency = (self.company_id or picking.company_id).currency_id.name
         europe_group_id = self.env.ref("base.europe")
         if (
             recipient_address_id.country_id not in europe_group_id.country_ids
             or recipient_address_id.state_id.outside_customs_territory
         ):
             product_data = self.prepare_product_data_request(picking)
-            company = self.company_id or self.env.company
-            currency = company.currency_id and company.currency_id.name
             package_data["customs"] = {
                 "exportType": self.dhl_export_type,
                 "exportDescription": self.dhl_export_type_description or "",
@@ -416,9 +414,7 @@ class DeliveryCarrier(models.Model):
         services = {}
         if insurance_value > 0:
             services["additionalInsurance"] = {
-                "currency": self.company_id
-                and self.company_id.currency_id
-                and self.company_id.currency_id.name,
+                "currency": currency,
                 "value": round(max(1, insurance_value), 2),
             }
 
