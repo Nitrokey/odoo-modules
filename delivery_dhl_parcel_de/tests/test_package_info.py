@@ -1,3 +1,5 @@
+import json
+
 from odoo.exceptions import ValidationError
 from odoo.tests import tagged
 
@@ -103,6 +105,24 @@ class TestPackageInfo(common.DhlCommon):
                 "bulkyGoods": True,
                 "endorsement": True,
             },
+        )
+
+    def test_carrier_without_company_uses_picking_currency(self):
+        self.carrier.company_id = False
+        partner = self._make_partner(
+            country_id=self.us.id, zip="10001", city="New York"
+        )
+        picking = self._make_picking(partner=partner)
+        data = self.carrier.dhl_parcel_de_provider_get_package_info(picking, 50.0)
+        currency = picking.company_id.currency_id.name
+        decoded = json.loads(json.dumps({"shipments": [data]}))["shipments"][0]
+        self.assertEqual(
+            decoded["services"]["additionalInsurance"],
+            {"currency": currency, "value": 50.0},
+        )
+        self.assertEqual(decoded["customs"]["postalCharges"]["currency"], currency)
+        self.assertEqual(
+            decoded["customs"]["items"][0]["itemValue"]["currency"], currency
         )
 
     def test_minimal_insurance_is_one(self):
