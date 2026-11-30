@@ -23,7 +23,7 @@
     "category": "Product",
     "version": "18.0.1.0.0",
     "author": "Trey (www.trey.es), Nitrokey",
-    "website": "https://github.com/OCA/server-tools",
+    "website": "https://github.com/Nitrokey/odoo-modules",
     "license": "AGPL-3",
     "depends": [
         "sale",
