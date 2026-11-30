@@ -4,7 +4,7 @@
     "summary": "Payment Acquirer to accept Bitcoin cryptocurrency payments",
     "version": "18.0.1.0.1",
     "author": "Nitrokey GmbH, Odoo Community Association (OCA)",
-    "website": "https://github.com/OCA/server-tools",
+    "website": "https://github.com/Nitrokey/odoo-modules",
     "license": "LGPL-3",
     "depends": ["payment", "website_sale", "base_automation", "account"],
     "data": [

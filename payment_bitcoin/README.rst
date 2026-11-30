@@ -13,9 +13,9 @@ Bitcoin Payment Acquirer
 .. |badge2| image:: https://img.shields.io/badge/licence-LGPL--3-blue.png
     :target: http://www.gnu.org/licenses/lgpl-3.0-standalone.html
     :alt: License: LGPL-3
-.. |badge3| image:: https://img.shields.io/badge/github-OCA%2Fserver--tools-lightgray.png?logo=github
-    :target: https://github.com/OCA/server-tools/tree/18.0/payment_bitcoin
-    :alt: OCA/server-tools
+.. |badge3| image:: https://img.shields.io/badge/github-Nitrokey%2Fodoo--modules-lightgray.png?logo=github
+    :target: https://github.com/Nitrokey/odoo-modules/tree/18.0/payment_bitcoin
+    :alt: Nitrokey/odoo-modules
 
 |badge1| |badge2| |badge3|
 
@@ -40,20 +40,28 @@ This module implements a Bitcoin payment acquirer for Odoo, allowing customers t
 Configuration
 =============
 
-1. Go to **Accounting → Configuration → Payment Providers**
-2. Find or create the Bitcoin payment provider
-3. Configure the following settings:
+1. Go to **Accounting → Configuration → Payment Providers → Bitcoin**:
 
-   * **Bitcoin Rate URL**: API endpoint to fetch current Bitcoin rates
-   * **Markup**: Percentage markup to add to the Bitcoin rate (e.g., 5 for 5%)
-   * **Digits**: Number of decimal places for Bitcoin amounts
-   * **Unit**: Bitcoin unit to use (BTC, mBTC, satoshi, etc.)
-   * **Valid Minutes**: How long a payment quote remains valid
+   * **State**: Enabled (or Test Mode), and click **Publish**
+   * **Enable Payment Methods**: activate the Bitcoin payment method
+   * **Journal**: bank journal in which received payments are registered
+   * **Deadline (in minutes)**: time the customer has to pay; shown as countdown
+   * **Orders older than (In hours)**: only orders and invoices newer than this are checked for payments
+   * **Bitcoin Send Email**: email the customer when the payment is received
 
-4. Go to **Accounting → Configuration → Bitcoin Addresses** to manage Bitcoin addresses
+2. Go to **Accounting → Configuration → Bitcoin Rate** and edit the single existing record (there must be exactly one):
 
-   * Add Bitcoin addresses that will be used for receiving payments
-   * Addresses are automatically assigned to orders when customers choose Bitcoin payment
+   * **Bitcoin Rate URL**: API returning the BTC amount; ``{CURRENCY}`` and ``{AMOUNT}`` are replaced
+   * **Markup (%)**: percentage added to the BTC amount
+   * **Display Unit**: BTC or mBTC
+   * **Round to Digits**: decimal places of the BTC amount
+   * **Rate Valid For (Minutes)**: how long a quoted rate is reused for the same amount
+
+3. Go to **Accounting → Configuration → Bitcoin Addresses** and add receiving addresses; each order or invoice gets one unused address, which is marked as used once the payment is reconciled.
+
+4. Optionally, in **Settings → Invoicing**, set the minimum number of unused Bitcoin addresses below which users get a notification.
+
+The scheduled action **Bitcoin: Addresses Check** runs hourly and registers payments received on assigned addresses.
 
 Usage
 =====
