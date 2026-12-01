@@ -348,9 +348,27 @@ class LivekitService {
         if (mediaStreamTrack && enabled) {
             await this._publishOrReplaceTrack(source, publication, mediaStreamTrack);
         } else if (!enabled && publication?.track) {
-            log("Muting/unmuting existing track for source:", source);
-            await publication.track.mute();
+            if (source === Source.MICROPHONE) {
+                log("Muting existing track for source:", source);
+                await publication.track.mute();
+            } else {
+                await this.unpublishTrack(source);
+            }
         }
+    }
+
+    /**
+     * Firefox can crash when a capture track is stopped while a WebRTC sender
+     * still encodes it, so a video track has to be unpublished before Odoo
+     * stops it. Odoo owns the MediaStreamTrack: LiveKit must not stop it.
+     */
+    async unpublishTrack(source) {
+        const publication = this.room?.localParticipant?.getTrackPublication(source);
+        if (!publication?.track) {
+            return;
+        }
+        log("Unpublishing track for source:", source);
+        await this.room.localParticipant.unpublishTrack(publication.track, false);
     }
 
     async _publishOrReplaceTrack(source, publication, mediaStreamTrack) {

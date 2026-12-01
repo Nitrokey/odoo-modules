@@ -8,6 +8,7 @@ import {
     openDiscuss,
     start,
     startServer,
+    triggerEvents,
 } from "@mail/../tests/mail_test_helpers";
 import {describe, expect, test, waitUntil} from "@odoo/hoot";
 import {livekitService} from "@mail_livekit/discuss/livekit_service";
@@ -110,6 +111,59 @@ test("setMicrophoneMuted unmutes the microphone published to the room", async ()
     await livekitService.setMicrophoneMuted(false);
 
     expect(publication.track.isMuted).toBe(false);
+});
+
+async function startScreenShare(pyEnv) {
+    const channelId = pyEnv["discuss.channel"].create({name: "General"});
+    const livekit = mockLivekit({identity: `partner:${serverState.partnerId}`});
+    await start();
+    await openDiscuss(channelId);
+    await click("[title='Start a Call']");
+    await click("[title='More']");
+    await click("[title='Share Screen']");
+    await waitUntil(() => livekit.screenPublication, {
+        timeout: 2000,
+        message: "the screen share should be published to the LiveKit room",
+    });
+    return livekit;
+}
+
+test("stopping a screen share unpublishes it before stopping the capture", async () => {
+    mockGetMedia();
+    const pyEnv = await startServer();
+    const livekit = await startScreenShare(pyEnv);
+    const mediaStreamTrack = livekit.screenPublication.track.mediaStreamTrack;
+
+    await triggerEvents(".o-discuss-Call-mainCards", ["mousemove"]);
+    await click("[title='More']");
+    await click("[title='Stop Sharing Screen']");
+    await waitUntil(() => !livekit.screenPublication, {
+        timeout: 2000,
+        message: "the screen share should be unpublished from the LiveKit room",
+    });
+
+    expect(livekit.unpublished).toEqual([
+        {source: Source.SCREEN, readyState: "live", stopOnUnpublish: false},
+    ]);
+    expect(mediaStreamTrack.readyState).toBe("ended");
+});
+
+test("a screen share ended by the browser is unpublished before it is stopped", async () => {
+    mockGetMedia();
+    const pyEnv = await startServer();
+    const livekit = await startScreenShare(pyEnv);
+    const mediaStreamTrack = livekit.screenPublication.track.mediaStreamTrack;
+
+    // The "Stop sharing" button of the browser
+    mediaStreamTrack.dispatchEvent(new Event("ended"));
+    await waitUntil(() => !livekit.screenPublication, {
+        timeout: 2000,
+        message: "the screen share should be unpublished from the LiveKit room",
+    });
+
+    expect(livekit.unpublished).toEqual([
+        {source: Source.SCREEN, readyState: "live", stopOnUnpublish: false},
+    ]);
 });
 
 test("refusing a second incoming call keeps the ongoing call connected", async () => {
