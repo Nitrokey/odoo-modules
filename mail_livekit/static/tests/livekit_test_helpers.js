@@ -84,6 +84,7 @@ class MockLocalParticipant {
         this.sid = `${identity}-local-sid`;
         this.trackPublications = new Map();
         this.publishedData = [];
+        this.unpublished = [];
     }
 
     getTrackPublication(source) {
@@ -104,10 +105,15 @@ class MockLocalParticipant {
         return publication;
     }
 
-    async unpublishTrack(track) {
+    async unpublishTrack(track, stopOnUnpublish = true) {
         for (const [source, publication] of this.trackPublications) {
             if (publication.track === track) {
                 this.trackPublications.delete(source);
+                this.unpublished.push({
+                    source,
+                    readyState: track.mediaStreamTrack?.readyState,
+                    stopOnUnpublish,
+                });
             }
         }
     }
@@ -266,6 +272,14 @@ export function mockLivekit({identity = "local"} = {}) {
         /** The microphone publication of the browser session under test, if any. */
         get microphonePublication() {
             return state.room?.localParticipant.getTrackPublication(Source.MICROPHONE);
+        },
+        /** The screen share publication of the browser session under test, if any. */
+        get screenPublication() {
+            return state.room?.localParticipant.getTrackPublication(Source.SCREEN);
+        },
+        /** The local tracks unpublished from the room, in order. */
+        get unpublished() {
+            return state.room?.localParticipant.unpublished ?? [];
         },
         /**
          * @param {String} peerIdentity e.g. `partner:7`

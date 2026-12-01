@@ -183,6 +183,20 @@ patch(Rtc.prototype, {
         }
     },
 
+    async toggleVideo(type, force) {
+        const sending =
+            type === "camera" ? this.state.sendCamera : this.state.sendScreen;
+        if (!(force ?? !sending)) {
+            // Odoo stops the capture track before updating the upload: it has
+            // to leave the room first (see `livekitService.unpublishTrack`).
+            // This must not be delayed by an `await`: when the browser ends a
+            // screen share, LiveKit would otherwise unpublish it on its own and
+            // stop the track while it is still being sent.
+            await this.network?.updateUpload(type, null);
+        }
+        return super.toggleVideo(...arguments);
+    },
+
     async _initConnection() {
         // Which stream is on display is a local viewing preference, not call
         // state: joining starts on the tiles, so that a focus left over from a
