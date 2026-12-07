@@ -2,6 +2,7 @@ import binascii
 import json
 import logging
 import re
+import textwrap
 
 import requests
 
@@ -127,6 +128,40 @@ class DeliveryCarrier(models.Model):
             r"(?i)\s*(?:packstation|postfiliale)\s*:?\s*", "", street2
         ).strip()
         return locker_id
+
+    @staticmethod
+    def _pack_name_lines(parts, width=50, ref=None):
+        """Lay out name parts on DHL name lines of at most ``width`` characters.
+
+        A part already contained as whole words in an earlier part is dropped, and a
+        part that is too long is wrapped at word boundaries onto the following lines.
+        """
+        lines = []
+        kept = []
+        for part in parts:
+            part = " ".join((part or "").split())
+            pattern = rf"(?<!\w){re.escape(part)}(?!\w)"
+            if not part or any(re.search(pattern, k, re.IGNORECASE) for k in kept):
+                continue
+            kept.append(part)
+            wrapped = textwrap.wrap(part, width)
+            if len(wrapped) > 1:
+                _logger.info(
+                    "DHL name of %s characters wrapped onto %s lines for %s",
+                    len(part),
+                    len(wrapped),
+                    ref,
+                )
+            lines += wrapped
+        return lines
+
+    @staticmethod
+    def _assign_name_fields(lines, fields=("name1", "name2", "name3")):
+        """Map lines onto the name fields; any surplus is joined into the last."""
+        values = dict(zip(fields, lines, strict=False))
+        if len(lines) > len(fields):
+            values[fields[-1]] = " ".join(lines[len(fields) - 1 :])
+        return values
 
     def _calculate_package_insurance(self, picking, package_weight, total_weight):
         """
@@ -340,7 +375,13 @@ class DeliveryCarrier(models.Model):
                 else "Packstation"
             )
             consignee = {
-                "name1": receiver_company or recipient_address_id.name,
+                **self._assign_name_fields(
+                    self._pack_name_lines(
+                        [receiver_company or recipient_address_id.name],
+                        ref=picking.name,
+                    ),
+                    ("name1", "name3"),
+                ),
                 "name2": receiver_street,
                 "addressStreet": address_street,
                 "addressHouse": locker_id,
@@ -351,12 +392,13 @@ class DeliveryCarrier(models.Model):
                 "phone": receiver_phone,
             }
         else:
+            name_lines = self._pack_name_lines(
+                [receiver_company, recipient_address_id.name], ref=picking.name
+            )
+            if receiver_street2:
+                name_lines.append(receiver_street2)
             consignee = {
-                "name1": receiver_company or recipient_address_id.name,
-                "name2": recipient_address_id.name
-                if receiver_company
-                else receiver_street2,
-                "name3": receiver_street2 if receiver_company else "",
+                **self._assign_name_fields(name_lines),
                 "addressStreet": receiver_street,
                 "postalCode": receiver_zip,
                 "city": receiver_city,

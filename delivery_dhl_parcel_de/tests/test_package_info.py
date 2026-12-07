@@ -60,6 +60,51 @@ class TestPackageInfo(common.DhlCommon):
         self.assertEqual(consignee["name3"], "Apt 2")
         self.assertEqual(consignee["addressStreet"], "Hauptstr. 1")
 
+    def test_long_company_name_wraps(self):
+        company = (
+            "Bundesanstalt für Materialforschung und -prüfung Abteilung Sicherheit"
+        )
+        partner = self._make_partner(company_name=company, street2=False)
+        picking = self._make_picking(partner=partner)
+        with self.assertLogs(
+            "odoo.addons.delivery_dhl_parcel_de.models.delivery_carrier", "INFO"
+        ) as logs:
+            consignee = self.carrier.dhl_parcel_de_provider_get_package_info(
+                picking, 0
+            )["consignee"]
+        self.assertIn(
+            f"DHL name of 69 characters wrapped onto 2 lines for {picking.name}",
+            logs.output[0],
+        )
+        self.assertEqual(
+            consignee["name1"], "Bundesanstalt für Materialforschung und -prüfung"
+        )
+        self.assertEqual(consignee["name2"], "Abteilung Sicherheit")
+        self.assertEqual(consignee["name3"], "Max Mustermann")
+
+    def test_person_in_company_name_is_dropped(self):
+        partner = self._make_partner(company_name="Max Mustermann IT-Service")
+        picking = self._make_picking(partner=partner)
+        consignee = self.carrier.dhl_parcel_de_provider_get_package_info(picking, 0)[
+            "consignee"
+        ]
+        self.assertEqual(consignee["name1"], "Max Mustermann IT-Service")
+        self.assertEqual(consignee["name2"], "Apt 2")
+        self.assertNotIn("name3", consignee)
+
+    def test_pack_name_lines(self):
+        pack = self.carrier._pack_name_lines
+        self.assertEqual(pack(["ACME GmbH", "Max", ""]), ["ACME GmbH", "Max"])
+        self.assertEqual(pack(["ACME GmbH", "acme  gmbh"]), ["ACME GmbH"])
+        self.assertEqual(pack(["Linux Solutions", "Li"]), ["Linux Solutions", "Li"])
+        self.assertEqual(pack(["a" * 60]), ["a" * 50, "a" * 10])
+
+    def test_assign_name_fields_surplus(self):
+        self.assertEqual(
+            self.carrier._assign_name_fields(["a", "b", "c", "d"]),
+            {"name1": "a", "name2": "b", "name3": "c d"},
+        )
+
     def test_packstation_recipient(self):
         partner = self._make_partner(street2="Packstation: 123")
         picking = self._make_picking(partner=partner)
