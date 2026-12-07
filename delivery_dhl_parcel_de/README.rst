@@ -11,6 +11,7 @@ Features
 * Generate and print shipping labels in Odoo
 * Deliver to DHL Packstations (lockers) and Postfilialen (post offices)
 * Insure shipments with a declared value of "Declared Value (%)" of the sale price
+* Wrap recipient names longer than 50 characters onto the next DHL name line
 
 Note that shipping rates are not retrieved from DHL but need to be configured.
 
