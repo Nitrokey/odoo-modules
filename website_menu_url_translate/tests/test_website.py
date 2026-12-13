@@ -55,3 +55,14 @@ class TestWebsiteLangRedirect(HttpCase):
         _logger.info(
             "[EN] Status: %s | Redirected to: %s", resp.status_code, redirect_url
         )
+
+    def test_03_default_keyword_redirect(self):
+        """The editor uses /website/lang/default to switch to the default lang."""
+        self.website.default_lang_id = self.env.ref("base.lang_en")
+        resp = self.url_open(
+            "/website/lang/default?r=/shop/some-product", allow_redirects=False
+        )
+        self.assertEqual(resp.status_code, 303)
+        self.assertTrue(resp.headers["Location"].endswith("/shop/some-product"))
+        self.assertNotIn("/default/", resp.headers["Location"])
+        self.assertEqual(resp.cookies.get("frontend_lang"), "en_US")
