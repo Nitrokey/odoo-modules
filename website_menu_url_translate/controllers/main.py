@@ -20,6 +20,8 @@ class Website(WebHome):
         """Redirect user to translated URL when changing language."""
         website = request.website
         default_lang = website.default_lang_id.url_code
+        if lang == "default":
+            lang = default_lang
 
         # Resolve target language code
         lang_data = request.env["res.lang"]._get_data(url_code=lang)
