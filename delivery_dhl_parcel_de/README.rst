@@ -51,6 +51,7 @@ Create Delivery Methods
       * DHL API Key: Add your own API key here
       * DHL API Secret: Add your own API secret here
       * DHL Tracking URL: (optional) Leave empty or use: ``https://www.dhl.de/en/privatkunden/pakete-empfangen/verfolgen.html?piececode=``
+      * DHL Tracking API URL: ``https://api-eu.dhl.com/track``; add "Shipment Tracking - Unified" to your DHL app so the DHL API Key works for it.
 
 5. Fill out the necessary information. The information below is only meant as an example:
 
@@ -73,6 +74,8 @@ Create Delivery Methods
         * Max Weight: e.g., ``10.00`` kg
 
      3. Save your changes
+
+   * Tracking state update sync: check it to update the delivery state of done transfers daily from DHL.
 
 6. Save your changes
 

@@ -2,13 +2,41 @@ import binascii
 import json
 import logging
 import re
+import time
+from datetime import datetime, timezone
 
 import requests
 
 from odoo import _, api, fields, models
-from odoo.exceptions import ValidationError
+from odoo.exceptions import UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
+
+DHL_TRACKING_STATES = {
+    "pre-transit": "shipping_recorded_in_carrier",
+    "transit": "in_transit",
+    "delivered": "customer_delivered",
+    "failure": "incident",
+}
+# Least advanced first: a transfer with several parcels is as far as its slowest one
+DELIVERY_STATE_ORDER = [
+    "incident",
+    "shipping_recorded_in_carrier",
+    "in_transit",
+    "customer_delivered",
+]
+# Initial DHL quota: 250 calls per day, at most 1 call per second
+DHL_TRACKING_INTERVAL = 1.0
+# Stay below limit_time_real (120 s) so the scheduled run is never killed
+DHL_TRACKING_TIME_BUDGET = 90.0
+UPS_TRACKING_NUMBER = re.compile(r"^1Z[0-9A-Z]{16}$")
+
+
+def new_tracking_run():
+    return {
+        "deadline": time.monotonic() + DHL_TRACKING_TIME_BUDGET,
+        "stopped": False,
+    }
 
 
 class DeliveryCarrier(models.Model):
@@ -87,6 +115,10 @@ class DeliveryCarrier(models.Model):
         copy=False,
         default="https://www.dhl.de/en/privatkunden/pakete-empfangen/verfolgen.html?piececode=",
         help="Obtained via Get Access! (app creation) and manually approved by DHL.",
+    )
+    dhl_tracking_state_update_sync = fields.Boolean(
+        string="Tracking state update sync",
+        help="Update the delivery state of done transfers from DHL tracking",
     )
     declared_value_percentage = fields.Float(
         string="Declared Value (%)",
@@ -683,3 +715,129 @@ class DeliveryCarrier(models.Model):
             raise ValidationError(
                 _("Please set tracking URL in DHL delivery method settings.")
             )
+
+    @staticmethod
+    def _dhl_tracking_numbers(picking):
+        numbers = []
+        for number in (picking.carrier_tracking_ref or "").split(","):
+            number = number.strip()
+            if (
+                number
+                and number not in numbers
+                and not UPS_TRACKING_NUMBER.match(number)
+            ):
+                numbers.append(number)
+        return numbers
+
+    @staticmethod
+    def _dhl_tracking_datetime(value):
+        try:
+            moment = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return fields.Datetime.now()
+        if moment.tzinfo:
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        return moment
+
+    def _dhl_tracking_request(self, number, picking):
+        time.sleep(DHL_TRACKING_INTERVAL)
+        account = self.carrier_account_id
+        params = {"trackingNumber": number, "service": "parcel-de"}
+        if picking.partner_id.zip:
+            params["recipientPostalCode"] = picking.partner_id.zip
+        return requests.request(
+            method="GET",
+            url=f"{account.dhl_tracking_api_url}/shipments",
+            params=params,
+            headers={"DHL-API-Key": account.dhl_api_key, "Accept": "application/json"},
+            timeout=30,
+        )
+
+    def dhl_parcel_de_provider_tracking_state_update(self, picking):
+        """Called by delivery_state for each done DHL transfer, manually or
+        by the "Update deliveries states" scheduled action."""
+        self.ensure_one()
+        if not self.dhl_tracking_state_update_sync:
+            return
+        numbers = self._dhl_tracking_numbers(picking)
+        if not numbers:
+            return
+        run = self.env.context.get("dhl_tracking_run") or new_tracking_run()
+        if (
+            run["stopped"]
+            or time.monotonic() + DHL_TRACKING_INTERVAL * len(numbers) > run["deadline"]
+        ):
+            # Left for the next run
+            return
+
+        shipments = {}
+        states = []
+        history = []
+        for number in numbers:
+            response = self._dhl_tracking_request(number, picking)
+            if response.status_code == 429:
+                run["stopped"] = True
+                if not self.env.context.get("cron_id"):
+                    raise UserError(
+                        _("The DHL tracking quota is used up, try again later.")
+                    )
+                _logger.warning("DHL tracking quota used up, stopping this run")
+                return
+            if response.status_code == 404:
+                states.append("shipping_recorded_in_carrier")
+                history.append(
+                    _(
+                        "%(number)s: not known at DHL yet",
+                        number=number,
+                    )
+                )
+                continue
+            if response.status_code != 200:
+                raise ValidationError(
+                    _(
+                        "DHL tracking of %(number)s failed: %(error)s",
+                        number=number,
+                        error=response.text,
+                    )
+                )
+            shipment = (response.json().get("shipments") or [{}])[0]
+            shipments[number] = shipment
+            state = DHL_TRACKING_STATES.get(
+                shipment.get("status", {}).get("statusCode")
+            )
+            if state:
+                states.append(state)
+            for event in shipment.get("events", []):
+                history.append(
+                    f"{event.get('timestamp')} - {number} - "
+                    f"{event.get('description') or event.get('status')}"
+                )
+
+        vals = {"tracking_state_history": "\n".join(history)}
+        if shipments:
+            vals["tracking_json"] = shipments
+        if states:
+            vals["delivery_state"] = min(states, key=DELIVERY_STATE_ORDER.index)
+        # Show the status of the least advanced parcel
+        slowest = sorted(
+            shipments.items(),
+            key=lambda item: DELIVERY_STATE_ORDER.index(
+                DHL_TRACKING_STATES.get(
+                    item[1].get("status", {}).get("statusCode"),
+                    "customer_delivered",
+                )
+            ),
+        )
+        if slowest:
+            number, shipment = slowest[0]
+            status = shipment.get("status", {})
+            tracking_state = status.get("description") or status.get("status")
+            if len(numbers) > 1:
+                tracking_state = f"{number}: {tracking_state}"
+            vals["tracking_state"] = tracking_state
+        if vals.get("delivery_state") == "customer_delivered":
+            vals["date_delivered"] = max(
+                self._dhl_tracking_datetime(shipment.get("status", {}).get("timestamp"))
+                for shipment in shipments.values()
+            )
+        picking.write(vals)

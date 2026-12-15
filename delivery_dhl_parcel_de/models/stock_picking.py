@@ -4,6 +4,8 @@ import json
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 
+from .delivery_carrier import new_tracking_run
+
 
 class StockPicking(models.Model):
     _inherit = "stock.picking"
@@ -64,6 +66,14 @@ class StockPicking(models.Model):
             picking.declared_value = picking._get_declared_value_base_amount() * (
                 picking.carrier_id.declared_value_percentage / 100.0
             )
+
+    def tracking_state_update(self):
+        # One time budget and quota state for all DHL transfers of this run
+        if "dhl_tracking_run" in self.env.context:
+            return super().tracking_state_update()
+        return super(
+            StockPicking, self.with_context(dhl_tracking_run=new_tracking_run())
+        ).tracking_state_update()
 
     def dhl_parcel_de_provider_return_shipment(self):
         """
