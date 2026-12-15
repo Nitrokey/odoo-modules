@@ -11,6 +11,7 @@
     "depends": [
         "stock_delivery",
         "delivery_carrier_account",
+        "delivery_state",
         "base_iso3166",
         "base_customs_territory",
         "sale_stock",

@@ -42,6 +42,10 @@
                     name="dhl_access_token"
                     invisible="delivery_type != 'dhl_parcel_de_provider'"
                 />
+                <field
+                    name="dhl_tracking_api_url"
+                    invisible="delivery_type != 'dhl_parcel_de_provider'"
+                />
             </field>
         </field>
     </record>

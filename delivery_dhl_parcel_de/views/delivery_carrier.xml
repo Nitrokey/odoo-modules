@@ -45,6 +45,7 @@
                                 name="dhl_tracking_url"
                                 required="delivery_type == 'dhl_parcel_de_provider'"
                             />
+                            <field name="dhl_tracking_state_update_sync" />
                         </group>
                         <group>
                             <field name="dhl_bulky_goods" />

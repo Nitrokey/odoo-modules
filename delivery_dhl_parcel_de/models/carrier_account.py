@@ -30,6 +30,11 @@ class CarrierAccount(models.Model):
         "DHL Access Token",
         copy=False,
     )
+    dhl_tracking_api_url = fields.Char(
+        "DHL Tracking API URL",
+        default="https://api-eu.dhl.com/track",
+        help="Test server: https://api-test.dhl.com/track",
+    )
 
     def dhl_parcel_de_get_access_token(self):
         """
