@@ -75,7 +75,7 @@ Create Delivery Methods
 
      3. Save your changes
 
-   * Tracking state update sync: check it to update the delivery state of done transfers daily from DHL.
+   * DHL tracking state update sync: check it to update the delivery state of done transfers daily from DHL.
 
 6. Save your changes
 
