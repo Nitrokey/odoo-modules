@@ -117,7 +117,7 @@ class DeliveryCarrier(models.Model):
         help="Obtained via Get Access! (app creation) and manually approved by DHL.",
     )
     dhl_tracking_state_update_sync = fields.Boolean(
-        string="Tracking state update sync",
+        string="DHL tracking state update sync",
         help="Update the delivery state of done transfers from DHL tracking",
     )
     declared_value_percentage = fields.Float(
