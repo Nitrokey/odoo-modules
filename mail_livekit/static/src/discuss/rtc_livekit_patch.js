@@ -1,4 +1,5 @@
 import {CONNECTION_TYPES, Rtc, rtcService} from "@mail/discuss/call/common/rtc_service";
+import {Deferred} from "@web/core/utils/concurrency";
 import {LiveKitAdapter} from "./livekit_adapter";
 import {PeerToPeer} from "@mail/discuss/call/common/peer_to_peer";
 import {RtcSession} from "@mail/discuss/call/common/rtc_session_model";
@@ -6,6 +7,23 @@ import {Source} from "./livekit_service";
 import {_t} from "@web/core/l10n/translation";
 import {browser} from "@web/core/browser/browser";
 import {patch} from "@web/core/utils/patch";
+import {rpc} from "@web/core/network/rpc";
+
+// How long an event of the room waits for the session of its participant
+const LIVEKIT_SESSION_TIMEOUT = 120_000;
+
+patch(RtcSession, {
+    _insert() {
+        const session = super._insert(...arguments);
+        const rtc = this.store.rtc;
+        if (rtc?._livekitAwaitedSessions?.size) {
+            // In a microtask: the member and the persona that tell whose
+            // session this is may come later in the very same batch of data.
+            Promise.resolve().then(() => rtc._livekitResolveAwaitedSessions());
+        }
+        return session;
+    },
+});
 
 patch(RtcSession.prototype, {
     livekit_token: undefined,
@@ -30,6 +48,17 @@ patch(PeerToPeer.prototype, {
 });
 
 patch(Rtc.prototype, {
+    setup() {
+        super.setup(...arguments);
+        /**
+         * Events of the LiveKit room that are waiting for the Odoo session of
+         * their participant, by LiveKit identity.
+         *
+         * @type {Map<string, {deferred: Deferred, timeout: number}>}
+         */
+        this._livekitAwaitedSessions = new Map();
+    },
+
     start() {
         super.start();
 
@@ -45,63 +74,143 @@ patch(Rtc.prototype, {
         });
     },
 
-    identityToSessionId(identity) {
-        // Convert LiveKit identity back to session ID
-        if (identity.startsWith("partner:")) {
-            const partnerId = parseInt(identity.split(":")[1], 10);
-            // Find the session with this partner ID
-            for (const session of this.state.channel.rtcSessions) {
-                if (session.partnerId === partnerId) {
-                    return session.id;
+    /**
+     * @param {String} identity LiveKit identity, as given by the server:
+     *   `partner:<partner id>` or `guest:<channel member id>`
+     * @returns {import("models").RtcSession|undefined} the session of that
+     *   participant in the current call, if this client knows about it
+     */
+    _livekitFindSession(identity) {
+        const channel = this.state.channel;
+        if (!channel || typeof identity !== "string") {
+            return undefined;
+        }
+        const [kind, rawId] = identity.split(":");
+        const id = parseInt(rawId, 10);
+        for (const session of channel.rtcSessions) {
+            const member = session.channelMember;
+            if (kind === "partner") {
+                const persona = member?.persona;
+                if (persona?.type === "partner" && persona.id === id) {
+                    return session;
                 }
-            }
-        } else if (identity.startsWith("guest:")) {
-            const guestId = parseInt(identity.split(":")[1], 10);
-            // Find the session with this channel member ID
-            for (const session of this.state.channel.rtcSessions) {
-                if (session.channelMember.id === guestId) {
-                    return session.id;
-                }
+            } else if (kind === "guest" && member?.id === id) {
+                return session;
             }
         }
-        return identity;
+        return undefined;
     },
 
-    fixEventIds(eventdata) {
-        if (eventdata.detail.payload.identity && !eventdata.detail.payload.sessionId) {
-            eventdata.detail.payload.sessionId = this.identityToSessionId(
-                eventdata.detail.payload.identity
-            );
+    /**
+     * The LiveKit room and the Odoo bus are two independent channels: what a
+     * participant publishes in the room may get here before their session does.
+     *
+     * @param {String} identity
+     * @returns {Promise<import("models").RtcSession|undefined>} resolved once
+     *   the session is known, with nothing if it does not show up or if the
+     *   call ends in the meantime
+     */
+    async _livekitWaitForSession(identity) {
+        const session = this._livekitFindSession(identity);
+        if (session || !this.state.channel) {
+            return session;
         }
-        if (
-            eventdata.detail.name === "info_change" &&
-            Object.keys(eventdata.detail.payload)[0].includes(":")
-        ) {
-            const fixedIdentity = this.identityToSessionId(
-                Object.keys(eventdata.detail.payload)[0]
-            );
-            eventdata.detail.payload = {
-                [fixedIdentity]:
-                    eventdata.detail.payload[Object.keys(eventdata.detail.payload)[0]],
-            };
+        let awaited = this._livekitAwaitedSessions.get(identity);
+        if (!awaited) {
+            const deferred = new Deferred();
+            const timeout = browser.setTimeout(() => {
+                this._livekitAwaitedSessions.delete(identity);
+                deferred.resolve();
+            }, LIVEKIT_SESSION_TIMEOUT);
+            awaited = {deferred, timeout};
+            this._livekitAwaitedSessions.set(identity, awaited);
+        }
+        return awaited.deferred;
+    },
+
+    /**
+     * @param {Object} [param0]
+     * @param {Boolean} [param0.abandon] stop waiting, whatever is known
+     */
+    _livekitResolveAwaitedSessions({abandon = false} = {}) {
+        for (const [identity, awaited] of [...this._livekitAwaitedSessions]) {
+            const session = abandon ? undefined : this._livekitFindSession(identity);
+            if (session || abandon) {
+                browser.clearTimeout(awaited.timeout);
+                this._livekitAwaitedSessions.delete(identity);
+                awaited.deferred.resolve(session);
+            }
+        }
+    },
+
+    identityToSessionId(identity) {
+        return this._livekitFindSession(identity)?.id ?? identity;
+    },
+
+    /**
+     * Turn the LiveKit identities of an event into Odoo session ids, waiting
+     * for the sessions that did not reach this client yet.
+     */
+    async fixEventIds(eventdata) {
+        const detail = eventdata.detail;
+        const payload = detail.payload;
+        if (!payload) {
+            return;
+        }
+        if (detail.name === "info_change") {
+            const fixedPayload = {};
+            for (const [key, info] of Object.entries(payload)) {
+                if (!key.includes(":")) {
+                    fixedPayload[key] = info;
+                    continue;
+                }
+                const session = await this._livekitWaitForSession(key);
+                if (session) {
+                    fixedPayload[session.id] = info;
+                }
+            }
+            detail.payload = fixedPayload;
+            return;
+        }
+        if (payload.identity && !payload.sessionId) {
+            const session = await this._livekitWaitForSession(payload.identity);
+            payload.sessionId = session?.id;
         }
     },
 
     async _handleNetworkUpdates(eventdata) {
         console.debug("LIVEKIT: Network update received", eventdata);
-        this.fixEventIds(eventdata);
+        // The adapter notifies every listener of every event, so the ones that
+        // have a handler of their own are filtered out.
+        const {name} = eventdata.detail;
+        if (name === "trackSubscribed" || name === "setAudioVolume") {
+            return;
+        }
+        if (name === "disconnected") {
+            // The periodic `call()` joins the room again
+            if (this.selfSession) {
+                this.selfSession.connectionState = "disconnected";
+            }
+            return;
+        }
+        const network = this.network;
+        await this.fixEventIds(eventdata);
+        if (this.network !== network) {
+            // The call ended while waiting for the session
+            return;
+        }
+        if (name === "track" && !eventdata.detail.payload.sessionId) {
+            return;
+        }
         return super._handleNetworkUpdates(eventdata);
     },
 
     async setAudioVolume(sessionId, element = null) {
-        if (!element) {
+        if (!element || !sessionId) {
             return;
         }
         const rtcSession = await this.store.RtcSession.getWhenReady(sessionId);
         if (!rtcSession) {
-            // `identityToSessionId` falls back to the raw identity when the
-            // attendee has no session on this client yet: there is nothing to
-            // bind the element to.
             return;
         }
         // `RtcSession.volume` reads back from `audioElement`, so the saved
@@ -121,50 +230,57 @@ patch(Rtc.prototype, {
             return;
         }
         console.debug("LIVEKIT: Set audio volume event received", eventdata);
-        this.fixEventIds(eventdata);
-        return this.setAudioVolume(
-            eventdata.detail.payload.sessionId,
-            eventdata.detail.payload.element
-        );
+        const {element} = eventdata.detail.payload;
+        if (element) {
+            // The element already plays: being deaf must not wait for the
+            // session of the attendee to be known.
+            element.muted = Boolean(this.selfSession?.isDeaf);
+        }
+        const network = this.network;
+        await this.fixEventIds(eventdata);
+        if (this.network !== network) {
+            return;
+        }
+        return this.setAudioVolume(eventdata.detail.payload.sessionId, element);
     },
 
     async handleTrackSubscribed(eventdata) {
-        console.debug("LIVEKIT: Track subscribed event received", eventdata);
-        this.fixEventIds(eventdata);
-        if (eventdata.detail.name === "trackSubscribed") {
-            const {identity, type, track} = eventdata.detail.payload;
-            const sessionId = this.identityToSessionId(identity);
-
-            console.debug(
-                `Track subscribed for session ${sessionId}, type ${type}. Triggering rebind.`
-            );
-
-            const rtcSession = await this.store.RtcSession.getWhenReady(sessionId);
-            if (!rtcSession) {
-                // The attendee has no session on this client yet: their track
-                // is bound when it is replayed by `rebindExistingTracks`.
-                return;
-            }
-
-            // Store LiveKit track separately
-            rtcSession.livekitTracks.set(type, track);
-
-            // Create dummy MediaStream for UI rendering (hasVideo check)
-            const dummyStream = new window.MediaStream();
-            rtcSession.videoStreams.set(type, dummyStream);
-            await rtcSession.updateStreamState(type, true);
-
-            // Raise the focus view on an incoming screen share, the way the
-            // standard `handleRemoteTrack` does for the other connection types.
-            this.updateActiveSession(rtcSession, type, {addVideo: true});
-
-            // Trigger bus event to notify CallParticipantVideo to attach track
-            this.store.env.bus.trigger("LIVEKIT:TRACK:REBIND", {
-                sessionId: rtcSession.id,
-                type: type,
-                identity: identity,
-            });
+        if (eventdata.detail.name !== "trackSubscribed") {
+            return;
         }
+        console.debug("LIVEKIT: Track subscribed event received", eventdata);
+        const network = this.network;
+        // Waits for the session of an attendee who published before their
+        // session reached this client.
+        await this.fixEventIds(eventdata);
+        const {identity, type, track, sessionId} = eventdata.detail.payload;
+        const rtcSession = sessionId && this.store.RtcSession.get(sessionId);
+        if (!rtcSession || this.network !== network || !this.state.channel) {
+            return;
+        }
+
+        console.debug(
+            `Track subscribed for session ${sessionId}, type ${type}. Triggering rebind.`
+        );
+
+        // Store LiveKit track separately
+        rtcSession.livekitTracks.set(type, track);
+
+        // Create dummy MediaStream for UI rendering (hasVideo check)
+        const dummyStream = new window.MediaStream();
+        rtcSession.videoStreams.set(type, dummyStream);
+        await rtcSession.updateStreamState(type, true);
+
+        // Raise the focus view on an incoming screen share, the way the
+        // standard `handleRemoteTrack` does for the other connection types.
+        this.updateActiveSession(rtcSession, type, {addVideo: true});
+
+        // Trigger bus event to notify CallParticipantVideo to attach track
+        this.store.env.bus.trigger("LIVEKIT:TRACK:REBIND", {
+            sessionId: rtcSession.id,
+            type: type,
+            identity: identity,
+        });
     },
 
     /**
@@ -224,8 +340,8 @@ patch(Rtc.prototype, {
         );
 
         if (this.state.channel) {
+            // Publishes the local tracks once connected
             await this.call();
-            await this.updateUpload();
         }
     },
 
@@ -250,20 +366,69 @@ patch(Rtc.prototype, {
         }
     },
 
+    /**
+     * A token only lives for a few minutes, enough to join the room once: a new
+     * one is needed to join again after the connection was lost.
+     */
+    async _livekitRefreshToken(session) {
+        try {
+            const data = await rpc(
+                "/mail_livekit/session/refresh_token",
+                {session_id: session.id},
+                {silent: true}
+            );
+            if (data) {
+                this.store.insert(data);
+            }
+        } catch (error) {
+            console.warn("Failed to refresh the LiveKit token:", error);
+        }
+    },
+
+    /**
+     * Join the LiveKit room, unless that is already the case. Also called at a
+     * regular interval, which makes it the way back into the room after the
+     * connection was lost.
+     */
     async call() {
-        if (!this.network || this.network.isConnected()) {
+        const network = this.network;
+        const session = this.selfSession;
+        if (!network || !session || network.isConnected()) {
             return;
         }
+        // The call may end (or be replaced by another one) while any of the
+        // steps below is waiting.
+        const isCurrent = () =>
+            this.network === network && Boolean(this.selfSession?.eq(session));
         try {
+            if (network.livekitConnectionAttempted) {
+                await this._livekitRefreshToken(session);
+                if (!isCurrent()) {
+                    return;
+                }
+            }
+            network.livekitConnectionAttempted = true;
             console.debug("Connecting to LiveKit server...");
-            await this.network.connect(
-                this.selfSession.livekit_url,
-                this.selfSession.livekit_token
+            const connected = await network.connect(
+                session.livekit_url,
+                session.livekit_token
             );
-            this.selfSession.connectionState = "connected";
+            if (!connected || !isCurrent()) {
+                return;
+            }
+            session.connectionState = "connected";
         } catch (error) {
             console.error("Failed to connect to LiveKit server:", error);
-            this.selfSession.connectionState = "failed";
+            if (isCurrent()) {
+                session.connectionState = "failed";
+            }
+            return;
+        }
+        // A new connection starts with nothing published: this is also what
+        // puts the microphone and the videos back after joining again.
+        await this.updateUpload();
+        if (isCurrent()) {
+            network.updateInfo(this.formatInfo());
         }
     },
 
@@ -326,6 +491,7 @@ patch(Rtc.prototype, {
 
     clear() {
         this.network?.disconnect();
+        this._livekitResolveAwaitedSessions({abandon: true});
         if (this.state.channel) {
             this._clearRemoteLiveKitTracks(this.state.channel);
         }

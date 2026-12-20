@@ -3,14 +3,6 @@ import {CallParticipantVideo} from "@mail/discuss/call/common/call_participant_v
 import {patch} from "@web/core/utils/patch";
 
 patch(CallParticipantVideo.prototype, {
-    setIdentity() {
-        this.identity = this.props.session
-            ? this.props.session.partnerId
-                ? `partner:${this.props.session.partnerId}`
-                : `guest:${this.props.session.channelMember.id}`
-            : null;
-    },
-
     removeLiveKitTrack() {
         if (this.livekitTrack) {
             this.livekitTrack.detach();
@@ -22,18 +14,15 @@ patch(CallParticipantVideo.prototype, {
         super.setup(...arguments);
         this.livekitTrack = null;
 
-        this.setIdentity();
-
-        // Subscribe to track rebind events
+        // Subscribe to track rebind events: the props do not change when a
+        // track is replaced, so nothing else would bind the new one.
         useExternalListener(this.env.bus, "LIVEKIT:TRACK:REBIND", (event) => {
-            const {sessionId, identity, type} = event.detail;
-            if (this.props.identity === identity && this.props.type === type) {
+            const {sessionId, type} = event.detail;
+            const session = this.props.session;
+            if (session && session.id === sessionId && this.props.type === type) {
                 console.debug(
-                    `LIVEKIT:TRACK:REBIND for identity ${identity}, type ${type}`
+                    `LIVEKIT:TRACK:REBIND for session ${sessionId}, type ${type}`
                 );
-                if (sessionId && this.props.session.id !== sessionId) {
-                    this.removeLiveKitTrack();
-                }
                 this._update();
             }
         });
@@ -53,6 +42,7 @@ patch(CallParticipantVideo.prototype, {
         const type = this.props.type;
 
         if (!rtcSession) {
+            this.removeLiveKitTrack();
             this.root.el.srcObject = undefined;
             this.root.el.load();
             return;
@@ -80,6 +70,8 @@ patch(CallParticipantVideo.prototype, {
 
             // Don't call load() - LiveKit handles playback
         } else {
+            // The LiveKit track that was on display is gone
+            this.removeLiveKitTrack();
             // Fallback to standard Odoo MediaStream pattern
             if (rtcSession.getStream(type)) {
                 this.root.el.srcObject = rtcSession.getStream(type);

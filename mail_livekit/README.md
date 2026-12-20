@@ -101,9 +101,34 @@ Uses Odoo's `env.bus` for event propagation:
 
 This matches Odoo's existing patterns (e.g., `RTC-SERVICE:PLAY_MEDIA`)
 
-### Bundled Livekit SDK 2.19.2
+### Tokens and room membership
 
-- Includes LiveKit client SDK and processors
+- A LiveKit token is a credential: it is only ever sent to the owner of the RTC session,
+  in the answer to `join_call` (and to `/mail_livekit/session/refresh_token`). It is not
+  part of `_to_store`, whose result is also broadcasted to the other channel members.
+- Tokens live for 10 minutes, enough to join the room. The client asks for a new one
+  before joining again after a lost connection.
+- When a RTC session is deleted (leaving, being disconnected, garbage collection), its
+  participant is removed from the LiveKit room through the server API
+  (`RoomService/RemoveParticipant`), once the transaction is committed. The Odoo server
+  therefore needs HTTP(S) access to the LiveKit server URL.
+- With an incomplete configuration, calls fall back to the native RTC of Odoo and a
+  warning is logged.
+
+### Connection lifecycle
+
+- `livekitService` is a singleton: connecting and disconnecting are queued so that the
+  room of one call is fully closed before the next one is joined. Each adapter owns its
+  listeners.
+- `Rtc.call()` (also run every 30 seconds by Odoo) joins the room again after a lost
+  connection and publishes the local tracks again.
+- Events of the room that arrive before the Odoo session of their participant wait for
+  that session instead of being dropped.
+
+### Bundled Livekit SDK 2.26.3
+
+- `static/lib/livekit/livekit-client.umd.js` is `dist/livekit-client.umd.js` of the
+  `livekit-client` npm package, unmodified
 
 ## Limitations
 

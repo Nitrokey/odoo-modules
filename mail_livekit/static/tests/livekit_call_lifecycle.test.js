@@ -113,6 +113,50 @@ test("setMicrophoneMuted unmutes the microphone published to the room", async ()
     expect(publication.track.isMuted).toBe(false);
 });
 
+test("unmuting does not open the microphone of a user who is not talking", async () => {
+    const livekit = mockLivekit();
+    await livekitService.connect("wss://livekit.example", "token");
+    // Push to talk with the key released: Odoo keeps the track disabled.
+    const mediaStreamTrack = {kind: "audio", enabled: false};
+    await livekitService.setTrackEnabled(Source.MICROPHONE, true, mediaStreamTrack);
+    const publication = livekit.microphonePublication;
+    await publication.track.mute();
+
+    // LiveKit enables the track when unmuting it: Odoo's state has to win.
+    await livekitService.publishInfo({
+        isSelfMuted: false,
+        isDeaf: false,
+        isTalking: false,
+    });
+    expect(publication.track.isMuted).toBe(false);
+    expect(mediaStreamTrack.enabled).toBe(false);
+
+    // Key pressed: the microphone is sent.
+    await livekitService.publishInfo({
+        isSelfMuted: false,
+        isDeaf: false,
+        isTalking: true,
+    });
+    expect(mediaStreamTrack.enabled).toBe(true);
+});
+
+test("session info is sent again to an attendee joining later", async () => {
+    const livekit = mockLivekit();
+    await livekitService.connect("wss://livekit.example", "token");
+    await livekitService.publishInfo({isSelfMuted: false, isRaisingHand: true});
+    const {publishedData} = livekit.room.localParticipant;
+    expect(publishedData.length).toBe(1);
+
+    livekitService.handleParticipantConnected({identity: "partner:42"});
+    await waitUntil(() => publishedData.length === 2, {
+        timeout: 2000,
+        message: "the info should be sent to the attendee who just joined",
+    });
+    expect(publishedData[1].options.destinationIdentities).toEqual(["partner:42"]);
+    const sent = JSON.parse(new TextDecoder().decode(publishedData[1].payload));
+    expect(sent.info.isRaisingHand).toBe(true);
+});
+
 async function startScreenShare(pyEnv) {
     const channelId = pyEnv["discuss.channel"].create({name: "General"});
     const livekit = mockLivekit({identity: `partner:${serverState.partnerId}`});
