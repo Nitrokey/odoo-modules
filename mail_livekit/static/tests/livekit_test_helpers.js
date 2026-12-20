@@ -12,9 +12,11 @@ export function cleanupLivekitService() {
     livekitService.infoChangeListeners.clear();
     livekitService.trackSubscribedListeners.clear();
     livekitService.trackMutedListeners.clear();
+    livekitService.disconnectedListeners.clear();
     livekitService.room = null;
     livekitService.connected = false;
     livekitService.initiated = false;
+    livekitService.lastInfo = null;
     document
         .querySelectorAll(`.${livekitService.audioElementClass}`)
         .forEach((element) => element.remove());

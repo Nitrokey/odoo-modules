@@ -23,9 +23,39 @@ class LivekitService {
     infoChangeListeners = new Map();
     trackSubscribedListeners = new Map();
     trackMutedListeners = new Map();
+    disconnectedListeners = new Map();
     containerElement = null;
     initiated = false;
     connected = false;
+    // The session info last published, sent again to whoever joins later.
+    lastInfo = null;
+    // Connecting and disconnecting are asynchronous and share this singleton:
+    // they are chained so that one never runs in the middle of the other.
+    _queue = Promise.resolve();
+    // Incremented by each request to disconnect
+    _generation = 0;
+
+    _enqueue(operation) {
+        const result = this._queue.then(operation);
+        this._queue = result.catch(() => {
+            // The caller handles the failure, the chain carries on
+        });
+        return result;
+    }
+
+    /**
+     * Drop every listener registered under `name`.
+     */
+    unsubscribe(name) {
+        this.infoChangeListeners.delete(name);
+        this.trackSubscribedListeners.delete(name);
+        this.trackMutedListeners.delete(name);
+        this.disconnectedListeners.delete(name);
+    }
+
+    subscribeToDisconnected(name, listener) {
+        this.disconnectedListeners.set(name, listener);
+    }
 
     _formAudioElementId(identity) {
         return `livekit-audio-${identity}`;
@@ -110,16 +140,28 @@ class LivekitService {
 
     handleLocalTrackUnpublished(publication, participant) {
         log("Local track unpublished", publication, participant);
-        publication.track.detach();
+        publication.track?.detach();
     }
 
     handleActiveSpeakerChange(speakers) {
         log("Active speakers changed", speakers);
     }
 
-    handleDisconnect() {
-        log("Disconnected from LiveKit room");
+    handleDisconnect(reason) {
+        log("Disconnected from LiveKit room", reason);
         this.connected = false;
+        for (const listener of this.disconnectedListeners.values()) {
+            listener(reason);
+        }
+    }
+
+    handleParticipantConnected(participant) {
+        log("Participant connected", participant.identity);
+        // Session info is only published when it changes: whoever joins later
+        // would otherwise not know about a hand already raised, for instance.
+        if (this.lastInfo) {
+            this._sendInfo(this.lastInfo, [participant.identity]);
+        }
     }
 
     handleParticpantDisconnected(participant) {
@@ -202,26 +244,24 @@ class LivekitService {
     }
 
     async connect(url, token) {
-        if (this.initiated) {
-            log("Already connected or connecting to LiveKit");
-            return;
-        }
-
-        // If there's an existing room, disconnect it WITHOUT clearing listeners
-        if (this.room) {
-            log("Disconnecting existing room before reconnecting");
-            const roomToDisconnect = this.room;
-            this.room = null;
-            this.connected = false;
-            await roomToDisconnect.disconnect();
-            // Note: We don't clear listeners or set initiated=false here
-            // because we're reconnecting
-        }
-
+        // Queued after whatever is in progress: a connection of the previous
+        // call that is still starting, or its room being closed.
         this.initiated = true;
+        const generation = this._generation;
+        try {
+            await this._enqueue(() => this._connect(url, token, generation));
+        } finally {
+            this.initiated = false;
+        }
+    }
+
+    async _connect(url, token, generation) {
+        // A room left over from a connection that was lost
+        await this._closeRoom();
+
         this._start();
         log("Connecting to LiveKit:", url);
-        this.room = new Room({
+        const room = new Room({
             adaptiveStream: true,
             dynacast: true,
             videoCaptureDefaults: {
@@ -229,62 +269,146 @@ class LivekitService {
             },
             disconnectOnPageLeave: false,
         });
-
-        await this.room.prepareConnection(url, token);
-
-        this.room
-            .on(RoomEvent.TrackSubscribed, (...args) =>
-                this.handleTrackSubscribed(...args)
-            )
-            .on(RoomEvent.TrackUnsubscribed, (...args) =>
-                this.handleTrackUnsubscribed(...args)
-            )
-            .on(RoomEvent.ActiveSpeakersChanged, (...args) =>
-                this.handleActiveSpeakerChange(...args)
-            )
-            .on(RoomEvent.Disconnected, (...args) => this.handleDisconnect(...args))
-            .on(RoomEvent.LocalTrackUnpublished, (...args) =>
-                this.handleLocalTrackUnpublished(...args)
-            )
-            .on(RoomEvent.DataReceived, (payload, participant) => {
-                if (!participant) return;
-                if (payload.byteLength === 0) return;
-                const data = JSON.parse(new TextDecoder().decode(payload));
-                if (data.type === "info_change") {
-                    this.handleInfoChange({[participant.identity]: data.info});
+        this.room = room;
+        // A room keeps emitting events while it is being closed: only the
+        // current one may reach the listeners, which belong to the current call.
+        const ifCurrent =
+            (handler) =>
+            (...args) => {
+                if (this.room === room) {
+                    handler(...args);
                 }
-            })
-            .on(RoomEvent.TrackMuted, (...args) => this.handleTrackMuted(...args))
-            .on(RoomEvent.TrackUnmuted, (...args) => this.handleTrackUnmuted(...args))
-            .on(RoomEvent.AudioPlaybackStatusChanged, () => {
-                if (!this.room?.canPlaybackAudio) {
-                    log("Issue with audio playback: requires UI interaction");
-                }
-            })
-            .on(RoomEvent.Connected, () => {
-                log("Room connected - rebinding existing tracks");
-                setTimeout(() => this.rebindExistingTracks(), 100);
-            })
-            .on(RoomEvent.ParticipantDisconnected, (remoteParticipant) => {
-                this.handleParticpantDisconnected(remoteParticipant);
-            });
+            };
 
         try {
-            await this.room.connect(url, token);
+            await room.prepareConnection(url, token);
+
+            room.on(
+                RoomEvent.TrackSubscribed,
+                ifCurrent((...args) => this.handleTrackSubscribed(...args))
+            )
+                .on(
+                    RoomEvent.TrackUnsubscribed,
+                    ifCurrent((...args) => this.handleTrackUnsubscribed(...args))
+                )
+                .on(
+                    RoomEvent.ActiveSpeakersChanged,
+                    ifCurrent((...args) => this.handleActiveSpeakerChange(...args))
+                )
+                .on(
+                    RoomEvent.Disconnected,
+                    ifCurrent((...args) => this.handleDisconnect(...args))
+                )
+                .on(
+                    RoomEvent.LocalTrackUnpublished,
+                    ifCurrent((...args) => this.handleLocalTrackUnpublished(...args))
+                )
+                .on(
+                    RoomEvent.DataReceived,
+                    ifCurrent((payload, participant) =>
+                        this.handleDataReceived(payload, participant)
+                    )
+                )
+                .on(
+                    RoomEvent.TrackMuted,
+                    ifCurrent((...args) => this.handleTrackMuted(...args))
+                )
+                .on(
+                    RoomEvent.TrackUnmuted,
+                    ifCurrent((...args) => this.handleTrackUnmuted(...args))
+                )
+                .on(
+                    RoomEvent.AudioPlaybackStatusChanged,
+                    ifCurrent(() => {
+                        if (!room.canPlaybackAudio) {
+                            log("Issue with audio playback: requires UI interaction");
+                        }
+                    })
+                )
+                .on(
+                    RoomEvent.Connected,
+                    ifCurrent(() => {
+                        log("Room connected - rebinding existing tracks");
+                        setTimeout(() => {
+                            if (this.room === room) {
+                                this.rebindExistingTracks();
+                            }
+                        }, 100);
+                    })
+                )
+                .on(
+                    RoomEvent.ParticipantConnected,
+                    ifCurrent((remoteParticipant) =>
+                        this.handleParticipantConnected(remoteParticipant)
+                    )
+                )
+                .on(
+                    RoomEvent.ParticipantDisconnected,
+                    ifCurrent((remoteParticipant) =>
+                        this.handleParticpantDisconnected(remoteParticipant)
+                    )
+                );
+
+            await room.connect(url, token);
             log("Connected to LiveKit room");
-            this.connected = true;
-            this.initiated = false;
+            // Asked to disconnect in the meantime: closing the room is next in
+            // the queue, this connection must not be taken for a live one.
+            this.connected = generation === this._generation;
         } catch (error) {
             log("Failed to connect to LiveKit room:", error);
-            this.room = null;
-            this.initiated = false;
-            this.connected = false;
+            if (this.room === room) {
+                this.room = null;
+                this.connected = false;
+            }
+            try {
+                await room.disconnect();
+            } catch (e) {
+                log("Error closing the room after a failed connection:", e);
+            }
             throw error;
         }
     }
 
+    handleDataReceived(payload, participant) {
+        if (!participant || payload.byteLength === 0) {
+            return;
+        }
+        let data = null;
+        try {
+            data = JSON.parse(new TextDecoder().decode(payload));
+        } catch (error) {
+            log("Ignoring data that is not JSON:", error);
+            return;
+        }
+        if (data?.type === "info_change" && data.info) {
+            this.handleInfoChange({[participant.identity]: data.info});
+        }
+    }
+
+    /**
+     * Leave the room. The listeners are left alone: they belong to whoever
+     * subscribed them (see `unsubscribe`), which may already be the next call.
+     */
     async disconnect() {
-        if (!this.room && !this.initiated) {
+        // Synchronously, so that nothing takes this connection for a live one
+        // while the steps below wait for their turn.
+        this._generation++;
+        this.connected = false;
+        this.lastInfo = null;
+        await this._enqueue(() => this._closeRoom());
+    }
+
+    async _closeRoom() {
+        const room = this.room;
+        this.room = null;
+        this.connected = false;
+
+        log("Removing all audio elements");
+        document
+            .querySelectorAll(`.${this.audioElementClass}`)
+            .forEach((element) => element.remove());
+
+        if (!room) {
             log("Already disconnected");
             return;
         }
@@ -292,22 +416,16 @@ class LivekitService {
         log("Disconnecting from LiveKit");
 
         // Unpublish and stop all local tracks before disconnecting
-        if (this.room?.localParticipant) {
-            log("Unpublishing all local tracks");
+        if (room.localParticipant) {
             const localTracks = Array.from(
-                this.room.localParticipant.trackPublications.values()
+                room.localParticipant.trackPublications.values()
             );
-
             for (const publication of localTracks) {
                 if (publication.track) {
                     log("Stopping and unpublishing track:", publication.source);
                     try {
-                        // Stop the track first
                         publication.track.stop();
-                        // Then unpublish it
-                        await this.room.localParticipant.unpublishTrack(
-                            publication.track
-                        );
+                        await room.localParticipant.unpublishTrack(publication.track);
                     } catch (e) {
                         log("Error unpublishing track:", e);
                     }
@@ -315,26 +433,7 @@ class LivekitService {
             }
         }
 
-        log("Clearing info change listeners");
-        this.infoChangeListeners.clear();
-        this.trackSubscribedListeners.clear();
-        this.trackMutedListeners.clear();
-
-        log("Removing all audio elements");
-        const allLivekitAudio = document.querySelectorAll(".livekit-audio-element");
-        allLivekitAudio.forEach((element) => {
-            log("Removing orphaned audio element:", element.id);
-            element.remove();
-        });
-
-        const roomToDisconnect = this.room;
-        this.room = null;
-        this.initiated = false;
-        this.connected = false;
-
-        if (roomToDisconnect) {
-            await roomToDisconnect.disconnect();
-        }
+        await room.disconnect();
     }
 
     async setTrackEnabled(source, enabled, mediaStreamTrack = null) {
@@ -401,27 +500,65 @@ class LivekitService {
 
     async publishInfo(info) {
         log("Publishing info change:", info);
+        this.lastInfo = info;
+        await this._sendInfo(info);
+        try {
+            // Odoo only lets the microphone through while the user is talking
+            // (voice activation, push to talk) and neither muted nor deaf.
+            // Publishing is asynchronous: apply the state as it is by now.
+            const latest = this.lastInfo ?? info;
+            await this.setMicrophoneMuted(
+                latest.isSelfMuted,
+                !latest.isSelfMuted && !latest.isDeaf && Boolean(latest.isTalking)
+            );
+        } catch (error) {
+            log("Error updating the microphone:", error);
+        }
+    }
+
+    /**
+     * @param {Object} info
+     * @param {String[]} [destinationIdentities] everyone in the room if not set
+     */
+    async _sendInfo(info, destinationIdentities) {
         try {
             const data = JSON.stringify({type: "info_change", info});
             const payload = new TextEncoder().encode(data);
-            await this.room?.localParticipant.publishData(payload, {reliable: true});
-            await this.setMicrophoneMuted(info.isSelfMuted);
+            const options = {reliable: true};
+            if (destinationIdentities) {
+                options.destinationIdentities = destinationIdentities;
+            }
+            await this.room?.localParticipant.publishData(payload, options);
         } catch (error) {
             log("Error publishing info:", error);
         }
     }
 
-    async setMicrophoneMuted(muted) {
+    /**
+     * @param {Boolean} muted
+     * @param {Boolean} [enabled] whether Odoo wants the microphone to be sent
+     *   once unmuted. LiveKit enables the underlying MediaStreamTrack whenever
+     *   it unmutes a track, which would otherwise open the microphone of a user
+     *   who is not talking (push to talk key released, voice below threshold).
+     */
+    async setMicrophoneMuted(muted, enabled) {
         log("Setting microphone mute to:", muted);
         const publication = this.room?.localParticipant.getTrackPublication(
             Source.MICROPHONE
         );
-        if (publication?.track && publication.track.isMuted !== muted) {
+        const track = publication?.track;
+        if (!track) {
+            return;
+        }
+        if (track.isMuted !== muted) {
             if (muted) {
-                await publication.track.mute();
+                await track.mute();
             } else {
-                await publication.track.unmute();
+                await track.unmute();
             }
+        }
+        if (!muted && enabled !== undefined && track.mediaStreamTrack) {
+            track.mediaStreamTrack.enabled = enabled;
         }
     }
 
