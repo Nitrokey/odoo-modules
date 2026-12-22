@@ -11,6 +11,8 @@ import {rpc} from "@web/core/network/rpc";
 
 // How long an event of the room waits for the session of its participant
 const LIVEKIT_SESSION_TIMEOUT = 120_000;
+// How long leaving a call waits for the room to be closed
+const LIVEKIT_LEAVE_TIMEOUT = 2_000;
 
 patch(RtcSession, {
     _insert() {
@@ -430,6 +432,34 @@ patch(Rtc.prototype, {
         if (isCurrent()) {
             network.updateInfo(this.formatInfo());
         }
+    },
+
+    /**
+     * Leaving the call deletes the RTC session, which makes the server remove
+     * its participant from the LiveKit room. The room is left first, so that
+     * the server does not cut a connection the client still takes for a live
+     * one (which the LiveKit SDK reports as data channel errors).
+     */
+    async rpcLeaveCall(channel) {
+        const network = this.network;
+        if (network && this.state.channel && channel?.eq(this.state.channel)) {
+            let timeout = null;
+            try {
+                // Closing the room waits for a connection that is still
+                // starting: telling the server must not wait that long.
+                await Promise.race([
+                    network.disconnect(),
+                    new Promise((resolve) => {
+                        timeout = browser.setTimeout(resolve, LIVEKIT_LEAVE_TIMEOUT);
+                    }),
+                ]);
+            } catch (error) {
+                console.warn("Failed to leave the LiveKit room:", error);
+            } finally {
+                browser.clearTimeout(timeout);
+            }
+        }
+        return super.rpcLeaveCall(...arguments);
     },
 
     async _loadSfu() {
